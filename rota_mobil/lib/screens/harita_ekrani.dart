@@ -1,474 +1,610 @@
 import 'dart:convert';
-import 'dart:ui';
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:http/http.dart' as http;
 
+typedef MekanVerisi = Map<String, dynamic>;
+typedef RotaParcasi = ({List<LatLng> points, bool kesikli, int renkIndex});
+typedef YolSonucu = ({List<LatLng> points, double distance, double duration});
+
 class HaritaEkrani extends StatefulWidget {
-  final List<Map<String, dynamic>> rotamListesi;
-  final Function(Map<String, dynamic>) rotayaEkleCikar;
+  final LatLng? baslangicNoktasi;
+  final LatLng? bitisNoktasi;
+  final List<MekanVerisi> rotamListesi;
   final bool isOptimized;
+  final Function(LatLng?, LatLng?) onNoktalariGuncelle;
+  final VoidCallback onRotayiSifirla;
+  final Function(MekanVerisi) rotayaEkleCikar;
   final Function(bool) onToggleOptimize;
 
   const HaritaEkrani({
     super.key,
+    required this.baslangicNoktasi,
+    required this.bitisNoktasi,
     required this.rotamListesi,
-    required this.rotayaEkleCikar,
     required this.isOptimized,
+    required this.onNoktalariGuncelle,
+    required this.onRotayiSifirla,
+    required this.rotayaEkleCikar,
     required this.onToggleOptimize,
   });
+
   @override
   State<HaritaEkrani> createState() => _HaritaEkraniState();
 }
 
 class _HaritaEkraniState extends State<HaritaEkrani> {
-  List<Map<String, dynamic>> _tumMekanlar = [];
-  List<List<LatLng>> _routeSegments = [];
-  bool _loading = true;
+  final MapController _mapController = MapController();
 
-  bool _sadeceRotamiGoster = false;
-  final List<int> _seciliKategoriler = [];
+  List<MekanVerisi> _onerilenMekanlar = [];
+  List<RotaParcasi> _routeSegments = [];
+  bool _loading = false;
+  bool _sadeceSecilenler = false;
+  bool _yerelTiklama = false;
+  int _rotaIstekId = 0;
+
+  double? _toplamMesafeKm;
+  int? _toplamSureDk;
 
   final List<Color> _segmentColors = [
-    const Color(0xFF2196F3),
-    const Color(0xFF9C27B0),
-    const Color(0xFFFF9800),
-    const Color(0xFF00BCD4),
-    const Color(0xFFE91E63),
-    const Color(0xFF4CAF50),
-    const Color(0xFFF44336),
+    Colors.teal,
+    Colors.deepOrange,
+    Colors.blue,
+    Colors.purple,
+    Colors.green,
+    Colors.pink,
   ];
+
+  String get _apiKey => dotenv.env['GOOGLE_PLACES_API_KEY'] ?? '';
+
+  double? _koordinatAl(MekanVerisi m, List<String> anahtarlar) {
+    for (final k in anahtarlar) {
+      final v = m[k];
+      if (v is num) return v.toDouble();
+      if (v is String) {
+        final parsed = double.tryParse(v);
+        if (parsed != null) return parsed;
+      }
+    }
+    return null;
+  }
+
+  LatLng _araNokta(LatLng a, LatLng b, double t) {
+    return LatLng(
+      a.latitude + (b.latitude - a.latitude) * t,
+      a.longitude + (b.longitude - a.longitude) * t,
+    );
+  }
 
   @override
   void initState() {
     super.initState();
-    _fetchMekanlar();
-    _fetchGercelRota();
+    if (widget.baslangicNoktasi != null && widget.bitisNoktasi != null) {
+      _rotaCiziminiGuncelle();
+    }
   }
 
   @override
   void didUpdateWidget(covariant HaritaEkrani oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.rotamListesi != widget.rotamListesi ||
-        oldWidget.isOptimized != widget.isOptimized) {
-      _fetchGercelRota();
-    }
-  }
 
-  List<LatLng> _calculateSmoothOffset(
-    List<LatLng> points,
-    double offsetMeters,
-  ) {
-    if (points.length < 2) return points;
-    List<LatLng> result = [];
-    const Distance dist = Distance();
-
-    for (int i = 0; i < points.length; i++) {
-      if (i == 0) {
-        double b = dist.bearing(points[0], points[1]);
-        result.add(dist.offset(points[0], offsetMeters, (b + 90) % 360));
-      } else if (i == points.length - 1) {
-        double b = dist.bearing(points[i - 1], points[i]);
-        result.add(dist.offset(points[i], offsetMeters, (b + 90) % 360));
-      } else {
-        double b1 = (dist.bearing(points[i - 1], points[i]) + 360) % 360;
-        double b2 = (dist.bearing(points[i], points[i + 1]) + 360) % 360;
-
-        double angleDiff = (b2 - b1);
-        if (angleDiff < -180) angleDiff += 360;
-        if (angleDiff > 180) angleDiff -= 360;
-
-        if (angleDiff.abs() > 90) {
-          result.add(dist.offset(points[i], offsetMeters, (b1 + 90) % 360));
-          result.add(dist.offset(points[i], offsetMeters, (b2 + 90) % 360));
-          continue;
-        }
-
-        double bisector = (b1 + angleDiff / 2 + 90) % 360;
-        double miterMult = 1 / math.cos((angleDiff / 2) * math.pi / 180);
-
-        if (miterMult.abs() > 2.0) miterMult = 2.0 * miterMult.sign;
-
-        result.add(
-          dist.offset(points[i], offsetMeters * miterMult.abs(), bisector),
-        );
+    if (widget.baslangicNoktasi == null || widget.bitisNoktasi == null) {
+      if (_routeSegments.isNotEmpty || _toplamMesafeKm != null) {
+        setState(() {
+          _routeSegments = [];
+          _toplamMesafeKm = null;
+          _toplamSureDk = null;
+          if (widget.baslangicNoktasi == null) {
+            _onerilenMekanlar = [];
+          }
+        });
       }
-    }
-    return result;
-  }
-
-  Future<void> _fetchGercelRota() async {
-    if (widget.rotamListesi.length < 2) {
-      setState(() {
-        _routeSegments = [];
-      });
+      _yerelTiklama = false;
       return;
     }
 
-    final String coordinatesString = widget.rotamListesi
-        .map((m) => "${m['boylam']},${m['enlem']}")
-        .join(";");
-    String unrestrictedStr = List.filled(
-      widget.rotamListesi.length,
-      "unrestricted",
-    ).join(";");
+    if (_yerelTiklama) {
+      _yerelTiklama = false;
+      return;
+    }
 
-    String mode = widget.isOptimized ? "trip" : "route";
-    String params = widget.isOptimized
-        ? "roundtrip=false&source=first&steps=true&geometries=geojson&overview=false&approaches=$unrestrictedStr"
-        : "steps=true&geometries=geojson&overview=false&continue_straight=false&approaches=$unrestrictedStr";
+    final noktalarDegisti =
+        oldWidget.baslangicNoktasi != widget.baslangicNoktasi ||
+        oldWidget.bitisNoktasi != widget.bitisNoktasi;
+
+    if (noktalarDegisti) {
+      setState(() {
+        _onerilenMekanlar = [];
+        _routeSegments = [];
+        _toplamMesafeKm = null;
+        _toplamSureDk = null;
+      });
+      _kamerayiRotayaOrtala(widget.baslangicNoktasi!, widget.bitisNoktasi!);
+      _rotaCiziminiGuncelle();
+    } else if (oldWidget.rotamListesi != widget.rotamListesi) {
+      _rotaCiziminiGuncelle();
+    }
+  }
+
+  void _kamerayiRotayaOrtala(LatLng a, LatLng b) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      try {
+        final merkez = LatLng(
+          (a.latitude + b.latitude) / 2,
+          (a.longitude + b.longitude) / 2,
+        );
+        _mapController.move(merkez, 11.5);
+      } catch (_) {}
+    });
+  }
+
+  void _haritayaTiklandi(TapPosition pos, LatLng point) {
+    if (widget.baslangicNoktasi == null) {
+      widget.onNoktalariGuncelle(point, null);
+    } else {
+      _yerelTiklama = true;
+      widget.onNoktalariGuncelle(widget.baslangicNoktasi, point);
+      _rotaVeMekanlariGetir(baslangic: widget.baslangicNoktasi!, bitis: point);
+    }
+  }
+
+  void _geriAl() {
+    if (widget.bitisNoktasi != null) {
+      setState(() {
+        _onerilenMekanlar = [];
+        _routeSegments = [];
+        _toplamMesafeKm = null;
+        _toplamSureDk = null;
+      });
+      widget.onNoktalariGuncelle(widget.baslangicNoktasi, null);
+    } else {
+      widget.onRotayiSifirla();
+    }
+  }
+
+  Future<void> _rotaVeMekanlariGetir({LatLng? baslangic, LatLng? bitis}) async {
+    final start = baslangic ?? widget.baslangicNoktasi;
+    final end = bitis ?? widget.bitisNoktasi;
+    if (start == null || end == null) return;
+
+    setState(() => _loading = true);
+    await _rotaCiziminiGuncelle(baslangic: start, bitis: end);
+    await _kesintisizYolTaramasiYap(start, end);
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<YolSonucu?> _ikiNoktaRotaGetir(LatLng a, LatLng b) async {
+    final coordStr =
+        "${a.longitude.toStringAsFixed(6)},${a.latitude.toStringAsFixed(6)};"
+        "${b.longitude.toStringAsFixed(6)},${b.latitude.toStringAsFixed(6)}";
+    final url = Uri.parse(
+      'https://router.project-osrm.org/route/v1/driving/$coordStr?overview=full&geometries=geojson',
+    );
+    try {
+      final res = await http.get(url);
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final routes = data['routes'] as List?;
+        if (routes != null && routes.isNotEmpty) {
+          final rota = routes[0];
+          final coords = rota['geometry']['coordinates'] as List? ?? [];
+          final points = coords
+              .map<LatLng>((c) => LatLng(c[1].toDouble(), c[0].toDouble()))
+              .toList();
+          if (points.isNotEmpty) {
+            return (
+              points: points,
+              distance: (rota['distance'] as num?)?.toDouble() ?? 0,
+              duration: (rota['duration'] as num?)?.toDouble() ?? 0,
+            );
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<YolSonucu?> _enYakinSahilYolunuBul(
+    LatLng a,
+    LatLng b, {
+    required bool bastan,
+  }) async {
+    double low = 0.0;
+    double high = 1.0;
+    YolSonucu? enIyi;
+
+    for (int i = 0; i < 5; i++) {
+      final mid = (low + high) / 2;
+      final hedef = bastan ? _araNokta(a, b, mid) : _araNokta(b, a, mid);
+      final sonuc = bastan
+          ? await _ikiNoktaRotaGetir(a, hedef)
+          : await _ikiNoktaRotaGetir(hedef, b);
+
+      if (sonuc != null) {
+        enIyi = sonuc;
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    return enIyi;
+  }
+
+  Future<void> _rotaCiziminiGuncelle({LatLng? baslangic, LatLng? bitis}) async {
+    final start = baslangic ?? widget.baslangicNoktasi;
+    final end = bitis ?? widget.bitisNoktasi;
+    if (start == null || end == null) return;
+
+    final mevcutIstek = ++_rotaIstekId;
+
+    final noktalar = <LatLng>[start];
+    for (final m in widget.rotamListesi) {
+      final lat = _koordinatAl(m, ['enlem', 'lat', 'latitude']);
+      final lng = _koordinatAl(m, ['boylam', 'lng', 'lon', 'longitude']);
+      if (lat != null && lng != null) {
+        noktalar.add(LatLng(lat, lng));
+      }
+    }
+    noktalar.add(end);
+
+    final coordStr = noktalar
+        .map(
+          (p) =>
+              "${p.longitude.toStringAsFixed(6)},${p.latitude.toStringAsFixed(6)}",
+        )
+        .join(";");
 
     final url = Uri.parse(
-      'https://router.project-osrm.org/$mode/v1/foot/$coordinatesString?$params',
+      'https://router.project-osrm.org/route/v1/driving/$coordStr?steps=true&geometries=geojson',
     );
 
     try {
       final response = await http.get(url);
+      if (mevcutIstek != _rotaIstekId) return;
+
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
-        final items = widget.isOptimized ? data['trips'] : data['routes'];
-        final legs = items[0]['legs'] as List;
+        final routes = data['routes'] as List?;
+        if (routes != null && routes.isNotEmpty) {
+          final rota = routes[0];
+          final legs = rota['legs'] as List? ?? [];
+          final mesafeMetre = (rota['distance'] as num?)?.toDouble();
+          final sureSaniye = (rota['duration'] as num?)?.toDouble();
 
-        List<List<LatLng>> allSegments = [];
-
-        for (var leg in legs) {
-          List<LatLng> segPoints = [];
-          final steps = leg['steps'] as List;
-          for (var step in steps) {
-            final geometry = step['geometry'];
-            if (geometry != null && geometry['coordinates'] != null) {
-              for (var coord in geometry['coordinates']) {
-                segPoints.add(LatLng(coord[1].toDouble(), coord[0].toDouble()));
+          final parcaliRota = <RotaParcasi>[];
+          for (int i = 0; i < legs.length; i++) {
+            final segment = <LatLng>[];
+            for (final step in (legs[i]['steps'] as List? ?? [])) {
+              for (final c
+                  in (step['geometry']['coordinates'] as List? ?? [])) {
+                segment.add(LatLng(c[1].toDouble(), c[0].toDouble()));
               }
+            }
+            if (segment.isNotEmpty) {
+              parcaliRota.add((points: segment, kesikli: false, renkIndex: i));
             }
           }
 
-          if (segPoints.length > 1) {
-            double dynamicOffset = 0.8 + ((allSegments.length % 4) * 0.5);
-            List<LatLng> shiftedSegment = _calculateSmoothOffset(
-              segPoints,
-              dynamicOffset,
-            );
-            allSegments.add(shiftedSegment);
+          if (parcaliRota.isNotEmpty && mounted) {
+            setState(() {
+              _routeSegments = parcaliRota;
+              _toplamMesafeKm = mesafeMetre != null
+                  ? mesafeMetre / 1000.0
+                  : null;
+              _toplamSureDk = sureSaniye != null
+                  ? (sureSaniye / 60).round()
+                  : null;
+            });
+            return;
           }
         }
-
-        setState(() {
-          _routeSegments = allSegments;
-        });
       }
     } catch (e) {
-      print("OSRM API Bağlantı Hatası: $e");
-    }
-  }
-
-  Future<void> _fetchMekanlar() async {
-    try {
-      final data = await Supabase.instance.client
-          .from('mekanlar')
-          .select('*, kategoriler(kategori_adi, ikon_kodu)');
-
-      setState(() {
-        _tumMekanlar = List<Map<String, dynamic>>.from(data);
-        _loading = false;
-      });
-    } catch (e) {
-      setState(() => _loading = false);
-    }
-  }
-
-  List<Marker> _buildDirectionalArrows() {
-    List<Marker> arrows = [];
-    final Distance distanceTool = const Distance();
-
-    for (int s = 0; s < _routeSegments.length; s++) {
-      var segmentPoints = _routeSegments[s];
-      if (segmentPoints.length < 2) continue;
-
-      int step = 8;
-
-      for (int i = 0; i < segmentPoints.length - 1; i += step) {
-        LatLng p1 = segmentPoints[i];
-        int nextIndex = (i + 2 < segmentPoints.length)
-            ? i + 2
-            : segmentPoints.length - 1;
-        if (nextIndex == i) break;
-
-        LatLng p2 = segmentPoints[nextIndex];
-
-        double bearingDeg = distanceTool.bearing(p1, p2);
-        double bearingRads = bearingDeg * math.pi / 180;
-
-        arrows.add(
-          Marker(
-            point: p1,
-            width: 24,
-            height: 24,
-            alignment: Alignment.center,
-            child: Transform.rotate(
-              angle: bearingRads,
-              child: const Icon(
-                Icons.keyboard_double_arrow_up_rounded,
-                color: Colors.white,
-                size: 18,
-                shadows: [
-                  Shadow(
-                    color: Colors.black,
-                    blurRadius: 5,
-                    offset: Offset(0, 1.5),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      }
-    }
-    return arrows;
-  }
-
-  Widget _buildPin(
-    String code,
-    bool isSelected,
-    int stepNumber,
-    int totalSelected,
-    bool hasCategoryFilter,
-  ) {
-    IconData icon;
-    Color catColor;
-    switch (code) {
-      case 'mosque':
-        icon = Icons.mosque_outlined;
-        catColor = const Color(0xFF008080);
-        break;
-      case 'museum':
-        icon = Icons.museum_outlined;
-        catColor = const Color(0xFF8B4513);
-        break;
-      case 'park':
-        icon = Icons.park_outlined;
-        catColor = const Color(0xFF228B22);
-        break;
-      case 'water':
-        icon = Icons.water_drop_outlined;
-        catColor = Colors.blue[700]!;
-        break;
-      case 'school':
-        icon = Icons.school_outlined;
-        catColor = Colors.indigo[800]!;
-        break;
-      default:
-        icon = Icons.location_on_outlined;
-        catColor = Colors.red[700]!;
+      debugPrint("Tekli rota çizim hatası, parça parça deneniyor: $e");
     }
 
-    if (!isSelected) {
-      return Container(
-        decoration: BoxDecoration(
-          color: catColor,
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.white, width: 2),
-          boxShadow: const [
-            BoxShadow(
-              color: Colors.black26,
-              blurRadius: 4,
-              offset: Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Center(child: Icon(icon, color: Colors.white, size: 18)),
-      );
-    } else {
-      if (hasCategoryFilter) {
-        return Container(
-          decoration: BoxDecoration(
-            color: catColor,
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.amberAccent, width: 3.5),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black45,
-                blurRadius: 6,
-                offset: Offset(0, 3),
-              ),
-            ],
-          ),
-          child: Center(
-            child: Text(
-              '$stepNumber',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
-              ),
-            ),
-          ),
-        );
+    // Yedek: Ada veya karayolu olmayan durak varsa etap etap çiz ve sahil yoluna bağla
+    const mesafeOlcer = Distance();
+    final etapIstekleri = <Future<YolSonucu?>>[];
+    for (int i = 0; i < noktalar.length - 1; i++) {
+      etapIstekleri.add(_ikiNoktaRotaGetir(noktalar[i], noktalar[i + 1]));
+    }
+
+    final etapSonuclari = await Future.wait(etapIstekleri);
+    if (mevcutIstek != _rotaIstekId || !mounted) return;
+
+    final parcaliRota = <RotaParcasi>[];
+    double toplamMetre = 0;
+    double toplamSaniye = 0;
+
+    for (int i = 0; i < etapSonuclari.length; i++) {
+      final sonuc = etapSonuclari[i];
+      if (sonuc != null) {
+        parcaliRota.add((points: sonuc.points, kesikli: false, renkIndex: i));
+        toplamMetre += sonuc.distance;
+        toplamSaniye += sonuc.duration;
       } else {
-        Color prevColor;
-        Color nextColor;
+        final a = noktalar[i];
+        final b = noktalar[i + 1];
 
-        if (stepNumber == 1) {
-          prevColor = _segmentColors[0];
-          nextColor = _segmentColors[0];
-        } else if (stepNumber == totalSelected) {
-          int segIndex = (stepNumber - 2) % _segmentColors.length;
-          prevColor = _segmentColors[segIndex];
-          nextColor = _segmentColors[segIndex];
-        } else {
-          int prevSegIndex = (stepNumber - 2) % _segmentColors.length;
-          int nextSegIndex = (stepNumber - 1) % _segmentColors.length;
-          prevColor = _segmentColors[prevSegIndex];
-          nextColor = _segmentColors[nextSegIndex];
+        final sahiller = await Future.wait([
+          _enYakinSahilYolunuBul(a, b, bastan: true),
+          _enYakinSahilYolunuBul(a, b, bastan: false),
+        ]);
+        if (mevcutIstek != _rotaIstekId || !mounted) return;
+
+        final basYol = sahiller[0];
+        final sonYol = sahiller[1];
+
+        LatLng denizBas = a;
+        LatLng denizSon = b;
+
+        if (basYol != null && basYol.points.length >= 2) {
+          parcaliRota.add((
+            points: basYol.points,
+            kesikli: false,
+            renkIndex: i,
+          ));
+          denizBas = basYol.points.last;
+          toplamMetre += basYol.distance;
+          toplamSaniye += basYol.duration;
         }
 
-        return Container(
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: LinearGradient(
-              colors: [prevColor, nextColor],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            border: Border.all(color: Colors.white, width: 3),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black54,
-                blurRadius: 6,
-                offset: Offset(0, 3),
-              ),
-            ],
-          ),
-          child: Center(
-            child: Text(
-              '$stepNumber',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
-              ),
-            ),
+        if (sonYol != null && sonYol.points.length >= 2) {
+          denizSon = sonYol.points.first;
+        }
+
+        parcaliRota.add((
+          points: [denizBas, denizSon],
+          kesikli: true,
+          renkIndex: i,
+        ));
+        final denizMesafe = mesafeOlcer.as(
+          LengthUnit.Meter,
+          denizBas,
+          denizSon,
+        );
+        toplamMetre += denizMesafe;
+        toplamSaniye += (denizMesafe / 1000.0) * 180;
+
+        if (sonYol != null && sonYol.points.length >= 2) {
+          parcaliRota.add((
+            points: sonYol.points,
+            kesikli: false,
+            renkIndex: i,
+          ));
+          toplamMetre += sonYol.distance;
+          toplamSaniye += sonYol.duration;
+        }
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _routeSegments = parcaliRota;
+        _toplamMesafeKm = toplamMetre / 1000.0;
+        _toplamSureDk = (toplamSaniye / 60).round();
+      });
+    }
+  }
+
+  Future<void> _kesintisizYolTaramasiYap(LatLng start, LatLng end) async {
+    if (_apiKey.isEmpty) return;
+
+    const Distance mesafeOlcer = Distance();
+    final tumYolNoktalari = _routeSegments.expand((s) => s.points).toList();
+    final taramaNoktalari = <LatLng>[];
+
+    double toplamMesafe = 0;
+    if (tumYolNoktalari.length >= 2) {
+      for (int i = 0; i < tumYolNoktalari.length - 1; i++) {
+        toplamMesafe += mesafeOlcer.as(
+          LengthUnit.Meter,
+          tumYolNoktalari[i],
+          tumYolNoktalari[i + 1],
+        );
+      }
+    } else {
+      toplamMesafe = mesafeOlcer.as(LengthUnit.Meter, start, end);
+    }
+
+    int radarSayisi = (toplamMesafe / 2500).clamp(6, 12).round();
+    double radarAraligi = toplamMesafe / radarSayisi;
+    double dinamikYaricap = (radarAraligi * 0.80).clamp(1200.0, 15000.0);
+    double minPinMesafesi = (toplamMesafe / 45).clamp(250.0, 2500.0);
+
+    if (tumYolNoktalari.length >= 2) {
+      double biriken = 0;
+      for (int i = 0; i < tumYolNoktalari.length - 1; i++) {
+        biriken += mesafeOlcer.as(
+          LengthUnit.Meter,
+          tumYolNoktalari[i],
+          tumYolNoktalari[i + 1],
+        );
+        if (biriken >= radarAraligi) {
+          taramaNoktalari.add(tumYolNoktalari[i + 1]);
+          biriken = 0;
+        }
+      }
+    } else {
+      for (int i = 1; i <= radarSayisi; i++) {
+        double oran = i / (radarSayisi + 1);
+        taramaNoktalari.add(
+          LatLng(
+            start.latitude + (end.latitude - start.latitude) * oran,
+            start.longitude + (end.longitude - start.longitude) * oran,
           ),
         );
       }
     }
-  }
 
-  List<Marker> _getDynamicMarkers() {
-    List<Marker> markers = [];
-    int totalSelected = widget.rotamListesi.length;
-    bool hasCategoryFilter = _seciliKategoriler.isNotEmpty;
+    final url = Uri.parse(
+      'https://places.googleapis.com/v1/places:searchNearby',
+    );
+    final headers = {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': _apiKey,
+      'X-Goog-FieldMask':
+          'places.id,places.displayName,places.location,places.rating,places.userRatingCount,places.photos,places.editorialSummary,places.primaryTypeDisplayName',
+    };
 
-    for (var m in _tumMekanlar) {
-      if (m['enlem'] == null || m['boylam'] == null) continue;
+    final Map<String, MekanVerisi> bulunanlar = {};
 
-      int routeIndex = widget.rotamListesi.indexWhere(
-        (item) => item['id'] == m['id'],
-      );
-      bool isSelected = routeIndex != -1;
-      int stepNumber = routeIndex + 1;
+    final istekler = taramaNoktalari.map((nokta) {
+      final body = jsonEncode({
+        "includedPrimaryTypes": [
+          "tourist_attraction",
+          "park",
+          "museum",
+          "historical_landmark",
+          "cultural_center",
+          "monument",
+          "national_park",
+          "garden",
+        ],
+        "maxResultCount": 8,
+        "languageCode": "tr",
+        "rankPreference": "POPULARITY",
+        "locationRestriction": {
+          "circle": {
+            "center": {
+              "latitude": nokta.latitude,
+              "longitude": nokta.longitude,
+            },
+            "radius": dinamikYaricap,
+          },
+        },
+      });
+      return http.post(url, headers: headers, body: body);
+    });
 
-      if (_sadeceRotamiGoster && !isSelected) continue;
-      if (hasCategoryFilter && !_seciliKategoriler.contains(m['kategori_id'])) {
-        continue;
+    try {
+      final yanitlar = await Future.wait(istekler);
+
+      for (final res in yanitlar) {
+        if (res.statusCode == 200) {
+          final places = jsonDecode(res.body)['places'] as List? ?? [];
+          for (final p in places) {
+            final String id = p['id'];
+            if (bulunanlar.containsKey(id)) continue;
+
+            final int yorumSayisi =
+                (p['userRatingCount'] as num?)?.toInt() ?? 0;
+            if (yorumSayisi < 30) continue;
+
+            final double lat = (p['location']['latitude'] as num).toDouble();
+            final double lng = (p['location']['longitude'] as num).toDouble();
+            final LatLng yeniKonum = LatLng(lat, lng);
+
+            if (mesafeOlcer.as(LengthUnit.Meter, yeniKonum, start) <
+                    minPinMesafesi ||
+                mesafeOlcer.as(LengthUnit.Meter, yeniKonum, end) <
+                    minPinMesafesi) {
+              continue;
+            }
+
+            bool cokYakinVar = bulunanlar.values.any((m) {
+              return mesafeOlcer.as(
+                    LengthUnit.Meter,
+                    yeniKonum,
+                    LatLng(m['enlem'], m['boylam']),
+                  ) <
+                  minPinMesafesi;
+            });
+            if (cokYakinVar) continue;
+
+            String? resimUrl;
+            if (p['photos'] != null && (p['photos'] as List).isNotEmpty) {
+              final photoName = p['photos'][0]['name'];
+              resimUrl =
+                  'https://places.googleapis.com/v1/$photoName/media?maxHeightPx=400&maxWidthPx=400&key=$_apiKey';
+            }
+
+            bulunanlar[id] = {
+              'id': id,
+              'isim': p['displayName']?['text'] ?? 'Mekan',
+              'enlem': lat,
+              'boylam': lng,
+              'puan': p['rating']?.toString() ?? '-',
+              'yorum_sayisi': yorumSayisi,
+              'kategori':
+                  p['primaryTypeDisplayName']?['text'] ?? 'Gezilecek Yer',
+              'aciklama': p['editorialSummary']?['text'],
+              'resim_url': resimUrl,
+            };
+          }
+        }
       }
-
-      String code = m['kategoriler']?['ikon_kodu'] ?? 'location';
-
-      markers.add(
-        Marker(
-          point: LatLng(m['enlem'], m['boylam']),
-          width: isSelected ? 44 : 38,
-          height: isSelected ? 44 : 38,
-          child: MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              onTap: () => _showSheet(m),
-              child: _buildPin(
-                code,
-                isSelected,
-                stepNumber,
-                totalSelected,
-                hasCategoryFilter,
-              ),
-            ),
-          ),
-        ),
-      );
+    } catch (e) {
+      debugPrint("Places API Hatası: $e");
     }
-    return markers;
+
+    if (mounted) {
+      setState(() => _onerilenMekanlar = bulunanlar.values.toList());
+    }
   }
 
-  void _showSheet(Map<String, dynamic> m) {
+  void _mekanDetayGoster(MekanVerisi m) {
     showModalBottomSheet(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
       builder: (context) => StatefulBuilder(
         builder: (context, setS) {
-          bool isAdded = widget.rotamListesi.any(
+          bool eklendiMi = widget.rotamListesi.any(
             (item) => item['id'] == m['id'],
           );
-          return Container(
-            padding: const EdgeInsets.all(20),
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(25)),
-            ),
+          return Padding(
+            padding: const EdgeInsets.all(16),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(15),
-                  child: Image.network(
-                    m['resim_url'],
-                    height: 180,
-                    width: double.infinity,
-                    fit: BoxFit.cover,
+                if (m['resim_url'] != null) ...[
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Image.network(
+                      m['resim_url'],
+                      height: 150,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 15),
+                  const SizedBox(height: 12),
+                ],
                 Text(
-                  m['isim'],
+                  m['isim'] ?? 'Mekan',
                   style: const TextStyle(
-                    fontSize: 22,
+                    fontSize: 18,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
+                const SizedBox(height: 4),
                 Text(
-                  m['kategoriler']?['kategori_adi'] ?? 'Genel',
-                  style: TextStyle(
-                    color: Colors.indigo[400],
-                    fontWeight: FontWeight.w600,
-                  ),
+                  "${m['kategori'] ?? 'Mekan'} • ⭐ ${m['puan'] ?? '-'} (${m['yorum_sayisi'] ?? 0} yorum)",
+                  style: const TextStyle(color: Colors.grey, fontSize: 13),
                 ),
-                const SizedBox(height: 10),
-                Text(m['aciklama'] ?? ''),
-                const SizedBox(height: 25),
+                if (m['aciklama'] != null) ...[
+                  const SizedBox(height: 8),
+                  Text(m['aciklama'], style: const TextStyle(fontSize: 14)),
+                ],
+                const SizedBox(height: 16),
                 SizedBox(
                   width: double.infinity,
-                  height: 50,
                   child: ElevatedButton(
                     onPressed: () {
                       widget.rotayaEkleCikar(m);
                       setS(() {});
                     },
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: isAdded
-                          ? Colors.green
-                          : Colors.indigo[700],
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(15),
-                      ),
+                      backgroundColor: eklendiMi ? Colors.red : Colors.teal,
                     ),
-                    child: Text(isAdded ? 'Rotadan Çıkar' : 'Rotama Ekle'),
+                    child: Text(
+                      eklendiMi ? 'Rotadan Çıkar' : 'Rotama Ekle',
+                      style: const TextStyle(color: Colors.white),
+                    ),
                   ),
                 ),
               ],
@@ -479,264 +615,320 @@ class _HaritaEkraniState extends State<HaritaEkrani> {
     );
   }
 
-  void _toggleKategori(int id) {
-    setState(() {
-      if (_seciliKategoriler.contains(id)) {
-        _seciliKategoriler.remove(id);
-      } else {
-        _seciliKategoriler.add(id);
-      }
-    });
-  }
+  List<Polyline> _polylineleriOlustur() {
+    final polylines = <Polyline>[];
+    const mesafeOlcer = Distance();
 
-  Widget _buildPremiumChip(
-    String label,
-    bool isSelected,
-    Color activeColor,
-    VoidCallback onTap,
-  ) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? activeColor : Colors.white.withOpacity(0.85),
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: isSelected
-              ? [
-                  BoxShadow(
-                    color: activeColor.withOpacity(0.4),
-                    blurRadius: 8,
-                    offset: const Offset(0, 3),
-                  ),
-                ]
-              : [],
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: isSelected ? Colors.white : Colors.indigo[900],
-            fontWeight: FontWeight.bold,
-            fontSize: 13,
-          ),
-        ),
-      ),
-    );
-  }
+    for (final parca in _routeSegments) {
+      if (parca.kesikli && parca.points.length >= 2) {
+        final a = parca.points.first;
+        final b = parca.points.last;
+        final mesafe = mesafeOlcer.as(LengthUnit.Meter, a, b);
+        final parcaSayisi = (mesafe / 300).clamp(6, 24).round() * 2;
 
-  void _showInfoDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Row(
-          children: [
-            Icon(Icons.info_outline, color: Colors.indigo[800]),
-            const SizedBox(width: 10),
-            const Text(
-              "Akıllı Rota",
-              style: TextStyle(fontWeight: FontWeight.bold),
+        for (int i = 0; i < parcaSayisi; i += 2) {
+          polylines.add(
+            Polyline(
+              points: [
+                _araNokta(a, b, i / parcaSayisi),
+                _araNokta(a, b, (i + 1) / parcaSayisi),
+              ],
+              color: Colors.blueGrey.shade600,
+              strokeWidth: 3.5,
             ),
-          ],
-        ),
-        content: const Text(
-          "Oto mod kapalıyken rotayı 'Rotam' sekmesinden kendi istediğiniz sıraya göre dizebilirsiniz.\n\nOto mod açıkken sistem yürüme mesafesini baz alarak en verimli güzergahı otomatik olarak hesaplar ve sıralar.",
-          style: TextStyle(fontSize: 15, height: 1.4),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(
-              "Anladım",
-              style: TextStyle(
-                color: Colors.indigo[800],
-                fontWeight: FontWeight.bold,
+          );
+        }
+      } else {
+        polylines.add(
+          Polyline(
+            points: parca.points,
+            color: _segmentColors[parca.renkIndex % _segmentColors.length],
+            strokeWidth: 4.5,
+          ),
+        );
+      }
+    }
+
+    return polylines;
+  }
+
+  List<Marker> _pinleriOlustur() {
+    final markers = <Marker>[];
+    final eklenenIdler = <String>{};
+
+    void mekanPiniEkle(MekanVerisi m) {
+      final id = m['id']?.toString() ?? '';
+      if (id.isNotEmpty && eklenenIdler.contains(id)) return;
+
+      final lat = _koordinatAl(m, ['enlem', 'lat', 'latitude']);
+      final lng = _koordinatAl(m, ['boylam', 'lng', 'lon', 'longitude']);
+      if (lat == null || lng == null) return;
+
+      final sira = widget.rotamListesi.indexWhere(
+        (item) => item['id'] == m['id'],
+      );
+      final secili = sira != -1;
+      if (_sadeceSecilenler && !secili) return;
+
+      if (id.isNotEmpty) eklenenIdler.add(id);
+
+      markers.add(
+        Marker(
+          point: LatLng(lat, lng),
+          width: 34,
+          height: 34,
+          child: GestureDetector(
+            onTap: () => _mekanDetayGoster(m),
+            child: Container(
+              decoration: BoxDecoration(
+                color: secili ? Colors.teal : Colors.orange[700],
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 2),
+              ),
+              child: Center(
+                child: secili
+                    ? Text(
+                        '${sira + 1}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      )
+                    : const Icon(Icons.star, color: Colors.white, size: 16),
               ),
             ),
           ),
-        ],
-      ),
-    );
+        ),
+      );
+    }
+
+    for (final m in _onerilenMekanlar) {
+      mekanPiniEkle(m);
+    }
+    for (final m in widget.rotamListesi) {
+      mekanPiniEkle(m);
+    }
+
+    if (widget.baslangicNoktasi != null) {
+      markers.add(
+        Marker(
+          point: widget.baslangicNoktasi!,
+          width: 40,
+          height: 40,
+          child: Container(
+            decoration: BoxDecoration(
+              color: Colors.green[700],
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 2.5),
+            ),
+            child: const Center(
+              child: Text(
+                'A',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (widget.bitisNoktasi != null) {
+      markers.add(
+        Marker(
+          point: widget.bitisNoktasi!,
+          width: 40,
+          height: 40,
+          child: Container(
+            decoration: BoxDecoration(
+              color: Colors.red[700],
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 2.5),
+            ),
+            child: const Center(
+              child: Text(
+                'B',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return markers;
+  }
+
+  String _sureMetni(int dk) {
+    if (dk < 60) return '$dk dk';
+    final saat = dk ~/ 60;
+    final kalan = dk % 60;
+    return kalan == 0 ? '$saat sa' : '$saat sa $kalan dk';
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : Stack(
+      body: Stack(
+        children: [
+          FlutterMap(
+            mapController: _mapController,
+            options: MapOptions(
+              initialCenter: const LatLng(41.0082, 28.9784),
+              initialZoom: 12.0,
+              onTap: _haritayaTiklandi,
+            ),
+            children: [
+              TileLayer(
+                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                userAgentPackageName: 'com.rota.app',
+              ),
+              PolylineLayer(polylines: _polylineleriOlustur()),
+              MarkerLayer(markers: _pinleriOlustur()),
+            ],
+          ),
+
+          Positioned(
+            top: 40,
+            left: 10,
+            right: 10,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                FlutterMap(
-                  options: const MapOptions(
-                    initialCenter: LatLng(41.0082, 28.9784),
-                    initialZoom: 14.5,
-                  ),
-                  children: [
-                    TileLayer(
-                      urlTemplate:
-                          'https://cartodb-basemaps-{s}.global.ssl.fastly.net/rastertiles/voyager/{z}/{x}/{y}.png',
-                      subdomains: const ['a', 'b', 'c', 'd'],
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
                     ),
-                    PolylineLayer(
-                      polylines: List.generate(_routeSegments.length, (index) {
-                        return Polyline(
-                          points: _routeSegments[index],
-                          color: _segmentColors[index % _segmentColors.length]
-                              .withOpacity(0.95),
-                          strokeWidth: 6.5,
-                          strokeCap: StrokeCap.round,
-                          strokeJoin: StrokeJoin.round,
-                        );
-                      }),
-                    ),
-                    MarkerLayer(markers: _buildDirectionalArrows()),
-                    MarkerLayer(markers: _getDynamicMarkers()),
-                  ],
-                ),
-                Positioned(
-                  top: 25,
-                  left: 15,
-                  right: 15,
-                  child: SafeArea(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(25),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.45),
-                            borderRadius: BorderRadius.circular(25),
-                            border: Border.all(
-                              color: Colors.white.withOpacity(0.5),
-                              width: 1.5,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                widget.baslangicNoktasi == null
+                                    ? "Başlangıç (A) noktasını seçin"
+                                    : widget.bitisNoktasi == null
+                                    ? "Varış (B) noktasını seçin"
+                                    : _onerilenMekanlar.isNotEmpty
+                                    ? "${_onerilenMekanlar.length} onaylı mekan bulundu"
+                                    : "${widget.rotamListesi.length} duraklı rota yüklendi",
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
                             ),
-                          ),
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            if (widget.baslangicNoktasi != null) ...[
+                              TextButton(
+                                onPressed: _geriAl,
+                                child: const Text("Geri Al"),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  setState(() {
+                                    _onerilenMekanlar = [];
+                                    _routeSegments = [];
+                                    _toplamMesafeKm = null;
+                                    _toplamSureDk = null;
+                                  });
+                                  widget.onRotayiSifirla();
+                                },
+                                child: const Text(
+                                  "Sıfırla",
+                                  style: TextStyle(color: Colors.red),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (_toplamMesafeKm != null && _toplamSureDk != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
                             child: Row(
                               children: [
-                                _buildPremiumChip(
-                                  '📍 Sadece Rotam',
-                                  _sadeceRotamiGoster,
-                                  Colors.indigo[800]!,
-                                  () => setState(
-                                    () => _sadeceRotamiGoster =
-                                        !_sadeceRotamiGoster,
+                                const Icon(
+                                  Icons.directions_car,
+                                  size: 16,
+                                  color: Colors.teal,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  "${_toplamMesafeKm!.toStringAsFixed(1)} km • ${_sureMetni(_toplamSureDk!)} • ${widget.rotamListesi.length} durak",
+                                  style: TextStyle(
+                                    color: Colors.teal.shade800,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
                                   ),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '🌍 Tümü',
-                                  _seciliKategoriler.isEmpty,
-                                  Colors.grey[800]!,
-                                  () => setState(
-                                    () => _seciliKategoriler.clear(),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '🕌 İbadethane',
-                                  _seciliKategoriler.contains(1),
-                                  const Color(0xFF008080),
-                                  () => _toggleKategori(1),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '🏛️ Tarihi Eser',
-                                  _seciliKategoriler.contains(2),
-                                  const Color(0xFF8B4513),
-                                  () => _toggleKategori(2),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '🌳 Doğa & Park',
-                                  _seciliKategoriler.contains(3),
-                                  const Color(0xFF228B22),
-                                  () => _toggleKategori(3),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '💧 Su Yapısı',
-                                  _seciliKategoriler.contains(4),
-                                  Colors.blue[700]!,
-                                  () => _toggleKategori(4),
-                                ),
-                                const SizedBox(width: 8),
-                                _buildPremiumChip(
-                                  '🎓 Eğitim',
-                                  _seciliKategoriler.contains(5),
-                                  Colors.indigo[800]!,
-                                  () => _toggleKategori(5),
                                 ),
                               ],
                             ),
                           ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (widget.bitisNoktasi != null)
+                  Row(
+                    children: [
+                      Card(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text("Sadece Seçtiklerim"),
+                              Switch(
+                                value: _sadeceSecilenler,
+                                onChanged: (v) =>
+                                    setState(() => _sadeceSecilenler = v),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
+                      if (_onerilenMekanlar.isEmpty)
+                        Card(
+                          child: TextButton.icon(
+                            onPressed: () => _rotaVeMekanlariGetir(),
+                            icon: const Icon(Icons.search, size: 18),
+                            label: const Text("Mekan Tara"),
+                          ),
+                        ),
+                    ],
                   ),
-                ),
-                Positioned(
-                  top: 100,
-                  right: 15,
-                  child: SafeArea(
-                    child: Container(
-                      padding: const EdgeInsets.only(
-                        left: 12,
-                        right: 6,
-                        top: 4,
-                        bottom: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.95),
-                        borderRadius: BorderRadius.circular(30),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Colors.black26,
-                            blurRadius: 6,
-                            offset: Offset(0, 3),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          GestureDetector(
-                            onTap: _showInfoDialog,
-                            child: Icon(
-                              Icons.info_outline,
-                              color: Colors.indigo[400],
-                              size: 22,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            "Oto",
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                              color: Colors.indigo[900],
-                            ),
-                          ),
-                          Switch(
-                            value: widget.isOptimized,
-                            onChanged: widget.onToggleOptimize,
-                            activeThumbColor: Colors.amberAccent,
-                            activeTrackColor: Colors.indigo[700],
-                            materialTapTargetSize:
-                                MaterialTapTargetSize.shrinkWrap,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
               ],
             ),
+          ),
+
+          if (_loading)
+            Container(
+              color: Colors.black26,
+              child: const Center(child: CircularProgressIndicator()),
+            ),
+
+          Positioned(
+            bottom: 20,
+            right: 20,
+            child: FloatingActionButton.extended(
+              onPressed: () => widget.onToggleOptimize(!widget.isOptimized),
+              backgroundColor: widget.isOptimized
+                  ? Colors.deepOrange
+                  : Colors.teal,
+              label: Text(
+                widget.isOptimized ? "Oto Sırala: Açık" : "Oto Sırala: Kapalı",
+                style: const TextStyle(color: Colors.white),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
